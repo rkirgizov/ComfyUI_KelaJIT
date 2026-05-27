@@ -18,6 +18,9 @@ build/
 *.swp
 *.swo
 
+# AI
+.coda/
+
 # JS/Node
 node_modules/
 *.log
