@@ -19,7 +19,7 @@ build/
 *.swo
 
 # AI
-.coda/
+.koda/
 
 # JS/Node
 node_modules/
