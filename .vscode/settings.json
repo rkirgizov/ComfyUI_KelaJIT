@@ -1,0 +1,5 @@
+{
+    "bg3ModHelper.rootModPath": "d:\\comfyui-rocm-051726\\custom_nodes\\ComfyUI_KelaJit",
+    "bg3ModHelper.packingPriority": 0,
+    "python-envs.defaultEnvManager": "ms-python.python:system"
+}

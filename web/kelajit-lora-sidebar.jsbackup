@@ -1,0 +1,761 @@
+// web/kelajit-lora-sidebar.js
+// Вкладка LoRA Manager в дизайне Media Assets ComfyUI
+
+import { app } from "../../scripts/app.js";
+
+const LOG_PREFIX = "[KelaJit Sidebar]";
+
+let g_andOrToggle = null;
+let g_tagContainer = null;
+let g_selectedTagsContainer = null;
+let g_clearTagsBtn = null;
+
+// ==================== API ====================
+
+async function fetchLoras() {
+    try {
+        const res = await fetch("/kelajit/loras/list", { cache: "no-store" });
+        const data = await res.json();
+        return data.success && Array.isArray(data.loras) ? data.loras.sort() : [];
+    } catch (e) {
+        console.error(LOG_PREFIX, "fetchLoras error:", e);
+        return [];
+    }
+}
+
+async function fetchLoraInfo(loraName) {
+    try {
+        const res = await fetch(`/kelajit/loras/info?name=${encodeURIComponent(loraName)}`);
+        const data = await res.json();
+        return data.success ? data.info : null;
+    } catch (e) {
+        console.error(LOG_PREFIX, "fetchLoraInfo error:", e);
+        return null;
+    }
+}
+
+async function loadLoraCache(loraName) {
+    try {
+        const res = await fetch(`/kelajit/lora-cache/load?name=${encodeURIComponent(loraName)}`);
+        const data = await res.json();
+        return data.success ? data.data : null;
+    } catch (e) { return null; }
+}
+
+function escapeHtml(text) {
+    const div = document.createElement("div");
+    div.textContent = text;
+    return div.innerHTML;
+}
+
+function sendLoraToNode(loraName) {
+    if (!app?.graph) {
+        alert("Граф не готов");
+        return false;
+    }
+    const nodes = app.graph._nodes.filter(n => n.type === "KelaJit_LoraLoader");
+    if (nodes.length === 0) {
+        alert("Нода KelaJit_LoraLoader не найдена!");
+        return false;
+    }
+    const node = nodes[0];
+    const widget = node.widgets?.find(w => w.name === "lora_name" || w.type === "combo");
+    if (widget) {
+        widget.value = loraName;
+        node.setDirtyCanvas(true, true);
+        return true;
+    }
+    return false;
+}
+
+// ==================== ПОЗИЦИОНИРОВАНИЕ ====================
+
+function getSidebarRightEdge() {
+    let bestEl = null;
+    let bestRight = 0;
+    
+    const candidates = document.querySelectorAll('.comfyui-sidebar, .sidebar, aside, [class*="sidebar"], .side-bar, .side_toolbar, .comfy-menu');
+    candidates.forEach(el => {
+        const rect = el.getBoundingClientRect();
+        if (rect.right > bestRight) {
+            bestRight = rect.right;
+            bestEl = el;
+        }
+    });
+    
+    return bestRight > 0 ? bestRight + 4 : 48;
+}
+
+function isSidebarVisible() {
+    return getSidebarRightEdge() > 100;
+}
+
+// ==================== ШИРОКАЯ ПАНЕЛЬ (DESIGN: Media Assets) ====================
+
+function createWidePanel() {
+    if (document.getElementById("kelajit-wide-panel")) return;
+
+    const savedWidth = parseInt(localStorage.getItem('kelajit_panel_width') || '1000', 10);
+    const width = Math.max(400, Math.min(1600, savedWidth));
+
+    const panel = document.createElement("div");
+    panel.id = "kelajit-wide-panel";
+    panel.style.cssText = `
+        position: fixed;
+        top: 110px;
+        left: -1600px;
+        width: ${width}px;
+        height: calc(100vh - 110px);
+        background: #1a1a1a;
+        border: 1px solid #333;
+        border-radius: 12px;
+        z-index: 10000;
+        transition: left 0.3s ease;
+        display: flex;
+        flex-direction: column;
+        font-family: sans-serif;
+        box-shadow: 0 4px 30px rgba(0,0,0,0.7);
+    `;
+
+    // Заголовок (как в Media Assets — минималистичный)
+    const header = document.createElement("div");
+    header.id = "kelajit-panel-header";
+    header.style.cssText = `
+        padding: 12px 16px;
+        border-bottom: 1px solid #333;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        background: #252525;
+        flex-shrink: 0;
+        cursor: grab;
+        user-select: none;
+    `;
+    header.innerHTML = `<span style="font-weight:600;color:#fff;font-size:0.95rem;">LoRA Manager</span>`;
+
+    const closeBtn = document.createElement("button");
+    closeBtn.innerHTML = "✕";
+    closeBtn.style.cssText = "background:none;border:none;color:#888;font-size:1.1rem;cursor:pointer;padding:4px 8px;";
+    closeBtn.onclick = closeWidePanel;
+    header.appendChild(closeBtn);
+    panel.appendChild(header);
+
+    const content = document.createElement("div");
+    content.id = "kelajit-wide-content";
+    content.style.cssText = "flex: 1; overflow-y: auto; padding: 16px; display: grid; grid-template-columns: 320px 1fr; gap: 16px;";
+    panel.appendChild(content);
+
+    // Resize handle
+    const resizer = document.createElement("div");
+    resizer.id = "kelajit-panel-resizer";
+    resizer.style.cssText = `
+        position: absolute;
+        right: 0;
+        top: 0;
+        bottom: 0;
+        width: 6px;
+        cursor: col-resize;
+        background: transparent;
+        z-index: 10001;
+    `;
+    resizer.addEventListener("mouseenter", () => resizer.style.background = "#4a9eff");
+    resizer.addEventListener("mouseleave", () => resizer.style.background = "transparent");
+    panel.appendChild(resizer);
+
+    document.body.appendChild(panel);
+
+    // === RESIZE ===
+    let isResizing = false;
+    let startX, startWidth;
+
+    resizer.addEventListener("mousedown", (e) => {
+        isResizing = true;
+        startX = e.clientX;
+        startWidth = panel.offsetWidth;
+        document.body.style.cursor = "col-resize";
+        document.body.style.userSelect = "none";
+        e.preventDefault();
+    });
+
+    document.addEventListener("mousemove", (e) => {
+        if (!isResizing) return;
+        const newWidth = startWidth + (e.clientX - startX);
+        if (newWidth > 300 && newWidth < 1600) {
+            panel.style.width = newWidth + "px";
+            localStorage.setItem('kelajit_panel_width', newWidth);
+        }
+    });
+
+    document.addEventListener("mouseup", () => {
+        if (isResizing) {
+            isResizing = false;
+            document.body.style.cursor = "";
+            document.body.style.userSelect = "";
+        }
+    });
+
+    // === DRAG ===
+    let isDragging = false;
+    let dragStartX, dragStartLeft;
+
+    header.addEventListener("mousedown", (e) => {
+        if (e.target === closeBtn) return;
+        isDragging = true;
+        dragStartX = e.clientX;
+        dragStartLeft = parseInt(panel.style.left || "0", 10);
+        header.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
+        e.preventDefault();
+    });
+
+    document.addEventListener("mousemove", (e) => {
+        if (!isDragging) return;
+        const newLeft = dragStartLeft + (e.clientX - dragStartX);
+        panel.style.left = newLeft + "px";
+    });
+
+    document.addEventListener("mouseup", () => {
+        if (isDragging) {
+            isDragging = false;
+            header.style.cursor = "grab";
+            document.body.style.userSelect = "";
+        }
+    });
+}
+
+function closeWidePanel() {
+    const panel = document.getElementById("kelajit-wide-panel");
+    if (panel) {
+        panel.style.left = "-1600px";
+    }
+}
+
+function openWidePanel(loraName) {
+    createWidePanel();
+    const panel = document.getElementById("kelajit-wide-panel");
+    const content = document.getElementById("kelajit-wide-content");
+    if (!panel || !content) return;
+
+    const edge = getSidebarRightEdge();
+    panel.style.left = edge + "px";
+
+    content.innerHTML = `
+        <div style="display:flex;flex-direction:column;gap:12px;">
+            <div style="background:#252525;border:1px solid #333;border-radius:8px;padding:12px;">
+                <div style="font-size:0.75rem;color:#888;margin-bottom:4px;">File</div>
+                <div style="font-weight:600;color:#4a9eff;word-break:break-all;font-size:0.9rem;">${escapeHtml(loraName)}</div>
+            </div>
+            <div id="kjs-wide-triggers" style="background:#252525;border:1px solid #333;border-radius:8px;padding:12px;">
+                <div style="font-size:0.75rem;color:#888;">Loading...</div>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;">
+                <button id="kjs-wide-send" style="padding:10px;background:#2a5a3a;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;font-weight:500;">📤 Add to Node</button>
+                <button id="kjs-wide-copy" style="padding:10px;background:#252525;color:#ddd;border:1px solid #333;border-radius:6px;cursor:pointer;font-size:0.85rem;">📋 Copy</button>
+            </div>
+        </div>
+        <div id="kjs-wide-gallery" style="background:#252525;border:1px solid #333;border-radius:8px;padding:16px;display:flex;align-items:center;justify-content:center;color:#666;font-size:0.85rem;">
+            Preview gallery
+        </div>
+    `;
+
+    document.getElementById("kjs-wide-send").addEventListener("click", () => {
+        const ok = sendLoraToNode(loraName);
+        const btn = document.getElementById("kjs-wide-send");
+        if (ok) {
+            btn.textContent = "✅ Added!";
+            setTimeout(() => { btn.textContent = "📤 Add to Node"; }, 1500);
+        }
+    });
+
+    document.getElementById("kjs-wide-copy").addEventListener("click", () => {
+        navigator.clipboard.writeText(loraName);
+        const btn = document.getElementById("kjs-wide-copy");
+        btn.textContent = "✅ Copied";
+        setTimeout(() => btn.textContent = "📋 Copy", 1000);
+    });
+
+    fetchLoraInfo(loraName).then(info => {
+        const box = document.getElementById("kjs-wide-triggers");
+        if (!box) return;
+        if (info && info.has_info) {
+            let html = "";
+            if (info.trigger_words?.length) {
+                html += `<div style="font-size:0.75rem;color:#888;margin-bottom:6px;">Trigger words</div>
+                <div style="background:#1a1a1a;padding:8px;border-radius:6px;font-size:0.85rem;color:#ddd;line-height:1.4;margin-bottom:10px;">${escapeHtml(info.trigger_words.join(", "))}</div>`;
+            }
+            if (info.civitai_url) {
+                html += `<a href="${info.civitai_url}" target="_blank" style="color:#4a9eff;font-size:0.85rem;">🔗 Civitai →</a>`;
+            }
+            box.innerHTML = html || '<div style="color:#888;font-size:0.85rem;">No info</div>';
+        } else {
+            box.innerHTML = '<div style="color:#888;font-size:0.85rem;">No info found</div>';
+        }
+    });
+}
+
+// ==================== СИНХРОНИЗАЦИЯ ====================
+
+function syncPanelWithSidebar() {
+    const panel = document.getElementById("kelajit-wide-panel");
+    if (!panel) return;
+
+    const currentLeft = parseInt(panel.style.left || "-1600", 10);
+    if (currentLeft < 0) return;
+
+    if (!isSidebarVisible()) {
+        closeWidePanel();
+    } else {
+        panel.style.left = getSidebarRightEdge() + "px";
+    }
+}
+
+function startSidebarWatcher() {
+    const sidebar = document.querySelector('.comfyui-sidebar, .sidebar, aside, [class*="sidebar"]');
+    if (!sidebar) {
+        setTimeout(startSidebarWatcher, 2000);
+        return;
+    }
+
+    if (window.ResizeObserver) {
+        const ro = new ResizeObserver(() => syncPanelWithSidebar());
+        ro.observe(sidebar);
+    }
+
+    const mo = new MutationObserver(() => syncPanelWithSidebar());
+    mo.observe(sidebar, { attributes: true, attributeFilter: ["class", "style"] });
+
+    window.addEventListener("resize", syncPanelWithSidebar);
+}
+
+// ==================== ВКЛАДКА В САЙДБАРЕ (DESIGN: Media Assets) ====================
+
+function buildSidebarContent(container) {
+    container.style.cssText = "display:flex;flex-direction:column;height:100%;color:var(--content-color,#ddd);";
+
+    // === HEADER: Поиск ===
+    const header = document.createElement("div");
+    header.style.cssText = "padding:12px 16px;display:flex;flex-direction:column;gap:12px;flex-shrink:0;";
+
+    const searchWrap = document.createElement("div");
+    searchWrap.style.cssText = "position:relative;width:100%;";
+
+    const searchIcon = document.createElement("span");
+    searchIcon.textContent = "🔍";
+    searchIcon.style.cssText = "position:absolute;left:12px;top:50%;transform:translateY(-50%);color:#888;font-size:0.9rem;pointer-events:none;";
+
+    const search = document.createElement("input");
+    search.type = "text";
+    search.placeholder = "Search LoRAs...";
+    search.style.cssText = "width:100%;box-sizing:border-box;padding:8px 12px 8px 36px;background:#252525;border:none;border-radius:8px;color:#ddd;font-size:0.85rem;outline:none;";
+
+    searchWrap.append(searchIcon, search);
+    header.appendChild(searchWrap);
+
+    // === TABS: Pill-табы ===
+    const tabsWrap = document.createElement("div");
+    tabsWrap.style.cssText = "display:flex;gap:4px;background:#252525;padding:4px;border-radius:8px;";
+
+    const tabList = document.createElement("button");
+    tabList.textContent = "List";
+    tabList.style.cssText = "flex:1;padding:6px 12px;background:#3a3a3a;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;font-weight:500;";
+
+    const tabGrid = document.createElement("button");
+    tabGrid.textContent = "Grid";
+    tabGrid.style.cssText = "flex:1;padding:6px 12px;background:transparent;color:#888;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;font-weight:500;";
+
+    tabsWrap.append(tabList, tabGrid);
+    header.appendChild(tabsWrap);
+
+    // === FILTERS ===
+    const filtersRow = document.createElement("div");
+    filtersRow.style.cssText = "display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap;";
+
+    const sortSelect = document.createElement("select");
+    sortSelect.style.cssText = "flex:1;min-width:80px;padding:6px 8px;background:#252525;border:none;border-radius:6px;color:#aaa;font-size:0.8rem;cursor:pointer;";
+    sortSelect.innerHTML = `<option value="name">Name</option><option value="downloads">DLs</option><option value="likes">Likes</option>`;
+
+    const baseModelSelect = document.createElement("select");
+    baseModelSelect.style.cssText = "flex:1;min-width:80px;padding:6px 8px;background:#252525;border:none;border-radius:6px;color:#aaa;font-size:0.8rem;cursor:pointer;";
+    baseModelSelect.innerHTML = `<option value="">All</option>`;
+
+    const nsfwSelect = document.createElement("select");
+    nsfwSelect.style.cssText = "flex:1;min-width:70px;padding:6px 8px;background:#252525;border:none;border-radius:6px;color:#aaa;font-size:0.8rem;cursor:pointer;";
+    nsfwSelect.innerHTML = `<option value="all">All</option><option value="sfw">SFW</option><option value="nsfw">NSFW</option>`;
+
+    const resetBtn = document.createElement("button");
+    resetBtn.textContent = "↺";
+    resetBtn.title = "Reset";
+    resetBtn.style.cssText = "padding:6px 10px;background:#3a3a3a;color:#888;border:none;border-radius:6px;cursor:pointer;font-size:0.9rem;";
+
+    filtersRow.append(sortSelect, baseModelSelect, nsfwSelect, resetBtn);
+    header.appendChild(filtersRow);
+
+    container.appendChild(header);
+
+    // === ТЕГИ ===
+    const tagFilterRow = document.createElement("div");
+    tagFilterRow.style.cssText = "display:flex;align-items:center;gap:8px;margin-bottom:12px;";
+
+    const toggleTagsBtn = document.createElement("button");
+    toggleTagsBtn.textContent = "🏷️";
+    toggleTagsBtn.title = "Tags";
+    toggleTagsBtn.style.cssText = "padding:6px 10px;background:#252525;color:#888;border:none;border-radius:6px;cursor:pointer;font-size:0.9rem;";
+
+    const selectedTagsContainer = document.createElement("div");
+    selectedTagsContainer.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;flex:1;min-height:32px;align-items:center;";
+
+    tagFilterRow.append(toggleTagsBtn, selectedTagsContainer);
+    header.appendChild(tagFilterRow);
+
+    const tagContainer = document.createElement("div");
+    tagContainer.style.cssText = "display:none;flex-direction:column;gap:8px;padding:12px;background:#252525;border:1px solid #333;border-radius:8px;margin-bottom:12px;max-height:200px;overflow-y:auto;";
+
+    const tagSearch = document.createElement("input");
+    tagSearch.placeholder = "Filter tags...";
+    tagSearch.style.cssText = "width:100%;padding:8px;background:#1a1a1a;border:none;border-radius:6px;color:#ddd;font-size:0.85rem;box-sizing:border-box;";
+
+    const tagsWrapper = document.createElement("div");
+    tagsWrapper.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+
+    tagContainer.append(tagSearch, tagsWrapper);
+    header.appendChild(tagContainer);
+
+    // === CONTENT ===
+    const content = document.createElement("div");
+    content.style.cssText = "flex:1;overflow-y:auto;padding:0 16px 16px 16px;";
+    container.appendChild(content);
+
+    let activeView = "list";
+
+    // ==================== ЛОГИКА ====================
+
+    let allLoras = [];
+    const allTags = new Set();
+    const loraIndex = new Map();
+    let baseModels = new Set();
+
+    // Глобальные элементы (one-time init)
+    if (!g_andOrToggle) {
+        g_andOrToggle = document.createElement("button");
+        g_andOrToggle.textContent = "AND";
+        g_andOrToggle.title = "Tag filter mode";
+        g_andOrToggle.style.cssText = "padding:6px 10px;background:#3a3a3a;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:0.75rem;min-width:45px;";
+        g_andOrToggle.dataset.mode = "and";
+        g_andOrToggle.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const isAnd = g_andOrToggle.dataset.mode === "and";
+            g_andOrToggle.dataset.mode = isAnd ? "or" : "and";
+            g_andOrToggle.textContent = isAnd ? "OR" : "AND";
+            applyFilters();
+        });
+    }
+
+    if (!g_selectedTagsContainer) {
+        g_selectedTagsContainer = document.createElement("div");
+        g_selectedTagsContainer.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;flex:1;min-height:32px;align-items:center;";
+    }
+
+    if (!g_clearTagsBtn) {
+        g_clearTagsBtn = document.createElement("button");
+        g_clearTagsBtn.textContent = "×";
+        g_clearTagsBtn.title = "Clear tags";
+        g_clearTagsBtn.style.cssText = "padding:6px 10px;background:#5a2a2a;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;display:none;";
+        g_clearTagsBtn.addEventListener("click", () => {
+            if (g_tagContainer) g_tagContainer.querySelectorAll("input[type='checkbox']").forEach(cb => cb.checked = false);
+            updateSelectedTagsDisplay();
+            applyFilters();
+        });
+    }
+
+    if (!g_tagContainer) {
+        g_tagContainer = tagContainer;
+    }
+
+    async function load() {
+        content.innerHTML = '<div style="color:#666;text-align:center;padding:40px;font-size:0.85rem;">Loading...</div>';
+        allLoras = await fetchLoras();
+        await buildIndex();
+        applyFilters();
+    }
+
+    async function buildIndex() {
+        for (const name of allLoras) {
+            const cached = await loadLoraCache(name);
+            if (cached) {
+                loraIndex.set(name, {
+                    baseModel: cached.baseModel || "Unknown",
+                    nsfwLevel: cached.nsfwLevel || 0,
+                    downloadCount: cached.downloadCount || 0,
+                    thumbsUpCount: cached.thumbsUpCount || 0,
+                    tags: cached.tags || []
+                });
+                if (cached.baseModel) baseModels.add(cached.baseModel);
+                if (cached.tags) cached.tags.forEach(t => allTags.add(t));
+            } else {
+                loraIndex.set(name, { baseModel: "Unknown", nsfwLevel: 0, downloadCount: 0, thumbsUpCount: 0, tags: [] });
+            }
+        }
+
+        baseModelSelect.innerHTML = `<option value="">All</option>`;
+        Array.from(baseModels).sort().forEach(m => {
+            const opt = document.createElement("option");
+            opt.value = m;
+            opt.textContent = m;
+            baseModelSelect.appendChild(opt);
+        });
+
+        buildTagList();
+    }
+
+    function buildTagList() {
+        const sortedTags = Array.from(allTags).sort();
+        g_tagContainer.innerHTML = "";
+
+        const tagSearchInput = g_tagContainer.querySelector("input");
+        const tagsWrap = g_tagContainer.querySelector("div");
+
+        sortedTags.forEach(tag => {
+            const label = document.createElement("label");
+            label.style.cssText = "display:inline-flex;align-items:center;gap:4px;font-size:0.8rem;color:#aaa;cursor:pointer;padding:4px 8px;background:#1a1a1a;border:1px solid #333;border-radius:6px;";
+
+            const checkbox = document.createElement("input");
+            checkbox.type = "checkbox";
+            checkbox.value = tag;
+            checkbox.style.cssText = "width:14px;height:14px;cursor:pointer;accent-color:#4a9eff;";
+
+            checkbox.addEventListener("change", () => {
+                updateSelectedTagsDisplay();
+                applyFilters();
+            });
+
+            const span = document.createElement("span");
+            span.textContent = tag;
+            span.style.cssText = "font-size:0.8rem;";
+
+            label.append(checkbox, span);
+            tagsWrap.appendChild(label);
+        });
+
+        tagSearchInput.addEventListener("input", () => {
+            const q = tagSearchInput.value.toLowerCase().trim();
+            tagsWrap.querySelectorAll("label").forEach(label => {
+                const tag = label.querySelector("input").value.toLowerCase();
+                label.style.display = q ? (tag.includes(q) ? "inline-flex" : "none") : "inline-flex";
+            });
+        });
+    }
+
+    function updateSelectedTagsDisplay() {
+        const selectedTags = Array.from(g_tagContainer.querySelectorAll("input[type='checkbox']:checked"));
+        g_selectedTagsContainer.innerHTML = "";
+
+        if (selectedTags.length === 0) {
+            g_selectedTagsContainer.innerHTML = "<span style='color:#666;font-size:0.75rem;'>No tags</span>";
+            g_clearTagsBtn.style.display = "none";
+            return;
+        }
+
+        g_clearTagsBtn.style.display = "inline-flex";
+
+        selectedTags.forEach(cb => {
+            const chip = document.createElement("span");
+            chip.style.cssText = "display:inline-flex;align-items:center;gap:4px;padding:4px 8px;background:#4a9eff;color:#fff;border-radius:6px;font-size:0.75rem;";
+
+            const span = document.createElement("span");
+            span.textContent = cb.value;
+
+            const removeBtn = document.createElement("button");
+            removeBtn.innerHTML = "×";
+            removeBtn.style.cssText = "background:none;border:none;color:#fff;cursor:pointer;font-size:1rem;padding:0 2px;";
+            removeBtn.addEventListener("click", () => {
+                cb.checked = false;
+                updateSelectedTagsDisplay();
+                applyFilters();
+            });
+
+            chip.append(span, removeBtn);
+            g_selectedTagsContainer.appendChild(chip);
+        });
+    }
+
+    function applyFilters() {
+        const q = search.value.toLowerCase().trim();
+        const sortBy = sortSelect.value;
+        const baseModel = baseModelSelect.value;
+        const nsfwFilter = nsfwSelect.value;
+        const selectedTags = Array.from(g_tagContainer.querySelectorAll("input[type='checkbox']:checked")).map(cb => cb.value.toLowerCase());
+        const tagMode = g_andOrToggle?.dataset?.mode || "and";
+
+        let items = allLoras.filter(name => {
+            if (q && !name.toLowerCase().includes(q)) return false;
+            const meta = loraIndex.get(name) || {};
+            if (baseModel && meta.baseModel !== baseModel) return false;
+            const isNsfw = (meta.nsfwLevel || 0) > 3;
+            if (nsfwFilter === "sfw" && isNsfw) return false;
+            if (nsfwFilter === "nsfw" && !isNsfw) return false;
+            if (selectedTags.length > 0) {
+                if (!meta.tags || meta.tags.length === 0) return false;
+                const tagsLower = meta.tags.map(t => t.toLowerCase());
+                if (tagMode === "and") {
+                    const hasAllTags = selectedTags.every(tag => tagsLower.includes(tag));
+                    if (!hasAllTags) return false;
+                } else {
+                    const hasAnyTag = selectedTags.some(tag => tagsLower.includes(tag));
+                    if (!hasAnyTag) return false;
+                }
+            }
+            return true;
+        });
+
+        items.sort((a, b) => {
+            const ma = loraIndex.get(a) || {};
+            const mb = loraIndex.get(b) || {};
+            if (sortBy === "downloads") return (mb.downloadCount || 0) - (ma.downloadCount || 0);
+            if (sortBy === "likes") return (mb.thumbsUpCount || 0) - (ma.thumbsUpCount || 0);
+            return a.localeCompare(b);
+        });
+
+        renderList(items);
+    }
+
+    function renderList(items) {
+        content.innerHTML = "";
+
+        if (items.length === 0) {
+            content.innerHTML = '<div style="color:#666;text-align:center;padding:40px;font-size:0.85rem;">No LoRAs found</div>';
+            return;
+        }
+
+        if (activeView === "list") {
+            const list = document.createElement("div");
+            list.style.cssText = "display:flex;flex-direction:column;gap:8px;";
+
+            items.forEach(name => {
+                const card = document.createElement("div");
+                card.style.cssText = "background:#252525;border:1px solid #333;border-radius:8px;padding:12px;cursor:pointer;transition:all 0.15s;";
+
+                const info = loraIndex.get(name) || {};
+
+                card.innerHTML = `
+                    <div style="font-size:0.85rem;color:#4a9eff;font-weight:600;word-break:break-all;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(name)}</div>
+                    ${info.baseModel && info.baseModel !== "Unknown" ? `<div style="font-size:0.7rem;color:#888;margin-top:4px;">${escapeHtml(info.baseModel)}</div>` : ""}
+                `;
+
+                card.addEventListener("mouseenter", () => card.style.borderColor = "#4a9eff");
+                card.addEventListener("mouseleave", () => card.style.borderColor = "#333");
+                card.addEventListener("click", () => openWidePanel(name));
+
+                list.appendChild(card);
+            });
+
+            content.appendChild(list);
+        } else {
+            const grid = document.createElement("div");
+            grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px;";
+
+            items.forEach(name => {
+                const card = document.createElement("div");
+                card.style.cssText = "background:#252525;border-radius:8px;overflow:hidden;cursor:pointer;transition:transform 0.1s;";
+
+                const thumb = document.createElement("div");
+                thumb.style.cssText = "aspect-ratio:1;background:#1e1e1e;display:flex;align-items:center;justify-content:center;font-size:2rem;";
+                thumb.textContent = "🧠";
+
+                const info = loraIndex.get(name) || {};
+                const metaDiv = document.createElement("div");
+                metaDiv.style.cssText = "padding:8px;";
+
+                const title = document.createElement("div");
+                title.textContent = name;
+                title.style.cssText = "font-size:0.8rem;color:#ddd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+
+                const sub = document.createElement("div");
+                sub.textContent = info.baseModel && info.baseModel !== "Unknown" ? info.baseModel : "";
+                sub.style.cssText = "font-size:0.7rem;color:#888;margin-top:2px;";
+
+                metaDiv.append(title, sub);
+                card.append(thumb, metaDiv);
+
+                card.addEventListener("mouseenter", () => card.style.transform = "scale(1.02)");
+                card.addEventListener("mouseleave", () => card.style.transform = "scale(1)");
+                card.addEventListener("click", () => openWidePanel(name));
+
+                grid.appendChild(card);
+            });
+
+            content.appendChild(grid);
+        }
+    }
+
+    search.addEventListener("input", applyFilters);
+    sortSelect.addEventListener("change", applyFilters);
+    baseModelSelect.addEventListener("change", applyFilters);
+    nsfwSelect.addEventListener("change", applyFilters);
+
+    toggleTagsBtn.addEventListener("click", () => {
+        g_tagContainer.style.display = g_tagContainer.style.display !== "none" ? "none" : "flex";
+    });
+
+    resetBtn.addEventListener("click", () => {
+        search.value = "";
+        sortSelect.value = "name";
+        baseModelSelect.value = "";
+        nsfwSelect.value = "all";
+        g_tagContainer.querySelectorAll("input[type='checkbox']").forEach(cb => cb.checked = false);
+        g_tagContainer.style.display = "none";
+        updateSelectedTagsDisplay();
+        applyFilters();
+    });
+
+    tabList.addEventListener("click", () => {
+        activeView = "list";
+        tabList.style.cssText = "flex:1;padding:6px 12px;background:#3a3a3a;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;font-weight:500;";
+        tabGrid.style.cssText = "flex:1;padding:6px 12px;background:transparent;color:#888;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;font-weight:500;";
+        applyFilters();
+    });
+
+    tabGrid.addEventListener("click", () => {
+        activeView = "grid";
+        tabGrid.style.cssText = "flex:1;padding:6px 12px;background:#3a3a3a;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;font-weight:500;";
+        tabList.style.cssText = "flex:1;padding:6px 12px;background:transparent;color:#888;border:none;border-radius:6px;cursor:pointer;font-size:0.85rem;font-weight:500;";
+        applyFilters();
+    });
+
+    load();
+}
+
+// ==================== РЕГИСТРАЦИЯ ====================
+
+app.registerExtension({
+    name: "KelaJit.LoRAManagerSidebar",
+    async setup() {
+        startSidebarWatcher();
+
+        const tryRegister = () => {
+            if (app.extensionManager?.registerSidebarTab) {
+                app.extensionManager.registerSidebarTab({
+                    id: "kelajit_lora_manager",
+                    icon: "pi pi-star",
+                    title: "LoRAs",
+                    tooltip: "KelaJit LoRA Manager",
+                    type: "custom",
+                    render: (el) => buildSidebarContent(el)
+                });
+                return true;
+            }
+            return false;
+        };
+
+        if (tryRegister()) return;
+
+        let attempts = 0;
+        const interval = setInterval(() => {
+            attempts++;
+            if (tryRegister()) {
+                clearInterval(interval);
+            } else if (attempts > 30) {
+                clearInterval(interval);
+            }
+        }, 300);
+    }
+});
